@@ -1,0 +1,143 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: Report Generator Serverless Application
+
+Globals:
+  Function:
+    Runtime: python3.12
+    Timeout: 120
+    MemorySize: 512
+    Architectures:
+      - x86_64
+    LoggingConfig:
+      LogFormat: JSON
+
+Resources:
+
+# --------------------------------------------------
+# S3 Bucket (Store Generated PDFs)
+# --------------------------------------------------
+  PdfBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: test-pdfgenerate-bucket-demo
+
+# --------------------------------------------------
+# DynamoDB Table (Track Job Status)
+# --------------------------------------------------
+  PdfJobsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: pdf-status-table-demo
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: case_id
+          AttributeType: S
+      KeySchema:
+        - AttributeName: case_id
+          KeyType: HASH
+
+# --------------------------------------------------
+# SQS Queue (Async Processing)
+# --------------------------------------------------
+  PdfQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: pdf-job-queue
+
+# --------------------------------------------------
+# API 1 - POST /generate-pdf
+# Creates job, sends message to SQS
+# --------------------------------------------------
+  PdfGenerateFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: pdf_generate/
+      Handler: app.lambda_handler
+      Events:
+        GenerateApi:
+          Type: Api
+          Properties:
+            Path: /generate-pdf
+            Method: post
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PdfJobsTable
+          QUEUE_URL: !Ref PdfQueue
+      Policies:
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PdfJobsTable
+        - SQSSendMessagePolicy:
+            QueueName: !GetAtt PdfQueue.QueueName
+
+# --------------------------------------------------
+# API 2 - GET /status/{case_id}
+# Returns job status and signed URL if completed
+# --------------------------------------------------
+  StatusFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: status_api/
+      Handler: app.lambda_handler
+      Events:
+        StatusApi:
+          Type: Api
+          Properties:
+            Path: /status/{case_id}
+            Method: get
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PdfJobsTable
+          BUCKET_NAME: !Ref PdfBucket
+      Policies:
+        - DynamoDBReadPolicy:
+            TableName: !Ref PdfJobsTable
+        - S3ReadPolicy:
+            BucketName: !Ref PdfBucket
+
+# --------------------------------------------------
+# Worker Function (Triggered by SQS)
+# Generates PDF and uploads to S3
+# --------------------------------------------------
+  PdfWorkerFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: pdf_sqs_worker/
+      Handler: app.lambda_handler
+      Events:
+        SQSTrigger:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt PdfQueue.Arn
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref PdfJobsTable
+          BUCKET_NAME: !Ref PdfBucket
+      Policies:
+        - SQSPollerPolicy:
+            QueueName: !GetAtt PdfQueue.QueueName
+        - DynamoDBCrudPolicy:
+            TableName: !Ref PdfJobsTable
+        - S3CrudPolicy:
+            BucketName: !Ref PdfBucket
+
+# --------------------------------------------------
+# test hello lambda function
+# --------------------------------------------------
+
+  HelloFunction:
+    Type: AWS::Serverless::Function
+    Properties:
+      CodeUri: hello_lambda/
+      Handler: app.lambda_handler
+      Events:
+        HelloApi:
+          Type: Api
+          Properties:
+            Path: /hello
+            Method: get
+
+Outputs:
+  ApiBaseUrl:
+    Description: Base API URL
+    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"

@@ -6,13 +6,43 @@ Globals:
   Function:
     Runtime: python3.12
     Timeout: 120
-    MemorySize: 512
+    MemorySize: 256
     Architectures:
       - x86_64
     LoggingConfig:
       LogFormat: JSON
+    Environment:
+      Variables:
+        S3_BUCKET_NAME: !Ref PdfBucket
+        DYNAMODB_TABLE: !Ref PdfJobsTable
+        SQS_QUEUE_URL: !Ref PdfQueue
+        NREL_API_KEY: !Ref NrelApiKey
+        IMAGE_DIR: /var/task/images
+
+Parameters:
+  NrelApiKey:
+    Type: String
+    Description: API Key for NREL PVWatts v8
+    NoEcho: true
 
 Resources:
+# --------------------------------------------------
+# API Gateway (REST)
+# --------------------------------------------------
+  PdfApiRestApi:
+    Type: AWS::Serverless::Api
+    Properties:
+      StageName: dev
+      Auth:
+        UsagePlan:
+          CreateUsagePlan: PER_API
+          Description: "PDF Generator Usage Plan"
+          Quota:
+            Limit: 1000
+            Period: DAY
+          Throttle:
+            RateLimit: 10
+            BurstLimit: 20
 
 # --------------------------------------------------
 # S3 Bucket (Store Generated PDFs)
@@ -20,7 +50,7 @@ Resources:
   PdfBucket:
     Type: AWS::S3::Bucket
     Properties:
-      BucketName: test-pdfgenerate-bucket-demo
+      BucketName: !Sub "pdf-generator-bucket-${AWS::Region}-${AWS::AccountId}"
 
 # --------------------------------------------------
 # DynamoDB Table (Track Job Status)
@@ -28,7 +58,6 @@ Resources:
   PdfJobsTable:
     Type: AWS::DynamoDB::Table
     Properties:
-      TableName: pdf-status-table-demo
       BillingMode: PAY_PER_REQUEST
       AttributeDefinitions:
         - AttributeName: case_id
@@ -43,7 +72,7 @@ Resources:
   PdfQueue:
     Type: AWS::SQS::Queue
     Properties:
-      QueueName: pdf-job-queue
+      VisibilityTimeout: 900 # 15 mins (Max Lambda execution time)
 
 # --------------------------------------------------
 # API 1 - POST /generate-pdf
@@ -58,12 +87,11 @@ Resources:
         GenerateApi:
           Type: Api
           Properties:
+            RestApiId: !Ref PdfApiRestApi
             Path: /generate-pdf
             Method: post
-      Environment:
-        Variables:
-          TABLE_NAME: !Ref PdfJobsTable
-          QUEUE_URL: !Ref PdfQueue
+            Auth:
+              ApiKeyRequired: true
       Policies:
         - DynamoDBCrudPolicy:
             TableName: !Ref PdfJobsTable
@@ -83,12 +111,11 @@ Resources:
         StatusApi:
           Type: Api
           Properties:
+            RestApiId: !Ref PdfApiRestApi
             Path: /status/{case_id}
             Method: get
-      Environment:
-        Variables:
-          TABLE_NAME: !Ref PdfJobsTable
-          BUCKET_NAME: !Ref PdfBucket
+            Auth:
+              ApiKeyRequired: true
       Policies:
         - DynamoDBReadPolicy:
             TableName: !Ref PdfJobsTable
@@ -104,15 +131,14 @@ Resources:
     Properties:
       CodeUri: pdf_sqs_worker/
       Handler: app.lambda_handler
+      Timeout: 300 # 5 minutes
+      MemorySize: 1024 # ReportLab needs memory
       Events:
         SQSTrigger:
           Type: SQS
           Properties:
             Queue: !GetAtt PdfQueue.Arn
-      Environment:
-        Variables:
-          TABLE_NAME: !Ref PdfJobsTable
-          BUCKET_NAME: !Ref PdfBucket
+            BatchSize: 1
       Policies:
         - SQSPollerPolicy:
             QueueName: !GetAtt PdfQueue.QueueName
@@ -134,10 +160,14 @@ Resources:
         HelloApi:
           Type: Api
           Properties:
+            RestApiId: !Ref PdfApiRestApi
             Path: /hello
             Method: get
 
 Outputs:
   ApiBaseUrl:
     Description: Base API URL
-    Value: !Sub "https://${ServerlessRestApi}.execute-api.${AWS::Region}.amazonaws.com/Prod/"
+    Value: !Sub "https://${PdfApiRestApi}.execute-api.${AWS::Region}.amazonaws.com/dev/"
+  S3BucketName:
+    Description: S3 Bucket for PDFs
+    Value: !Ref PdfBucket
